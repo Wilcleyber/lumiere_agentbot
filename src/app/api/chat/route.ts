@@ -7,6 +7,7 @@ import { createAdminClient } from '@/lib/supabase/server';
 
 export const dynamic = 'force-dynamic';
 const groq = createGroq({ apiKey: process.env.GROQ_API_KEY });
+const MODEL_ID = 'openai/gpt-oss-20b';
 
 export async function POST(req: Request) {
   try {
@@ -28,7 +29,7 @@ export async function POST(req: Request) {
 
     // 🧠 PASSO 1: A LUNA "PENSANDO" (EXTRAÇÃO SEMÂNTICA)
     const { text: extractedJson } = await generateText({
-      model: groq('llama-3.1-8b-instant'),
+      model: groq(MODEL_ID),
       system: `Analise a conversa e extraia os dados para o formulário. 
                Seja preciso. Se o usuário mudar de ideia, use a última informação.
                Converta horas para HH:mm.
@@ -79,7 +80,7 @@ export async function POST(req: Request) {
 
     // 4. RESPOSTA FLUIDA DA LUNA
     return streamText({
-      model: groq('llama-3.1-8b-instant'),
+      model: groq(MODEL_ID),
       messages: recentMessages,
       system: `Você é a Luna, atendente da Clínica Lumière. ✨
       
