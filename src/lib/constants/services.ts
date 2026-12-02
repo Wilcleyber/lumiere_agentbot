@@ -1,4 +1,4 @@
-import { createClient } from '@/lib/supabase/server';
+import { createAdminClient } from '@/lib/supabase/server';
 
 // Nosso cache em memória
 let servicesCache: any[] | null = null;
@@ -6,6 +6,11 @@ let lastFetch = 0;
 const CACHE_DURATION = 30 * 60 * 1000; // 30 minutos
 
 export async function getServices() {
+  const clinicOwnerId = process.env.CLINIC_OWNER_ID;
+  if (!clinicOwnerId) {
+    throw new Error('A variável de ambiente CLINIC_OWNER_ID não está configurada.');
+  }
+
   const now = Date.now();
 
   // Se já temos o cache e ele não expirou, retorna ele
@@ -17,10 +22,11 @@ export async function getServices() {
   // Se não, busca no Supabase
   try {
     console.log(">>> [DB] Buscando serviços no Supabase...");
-    const supabase = await createClient();
+    const supabase = await createAdminClient();
     const { data, error } = await supabase
       .from('services') 
-      .select('name, price, duration, user_id');
+      .select('id, name, price, duration, user_id')
+      .eq('user_id', clinicOwnerId);
 
     if (error) throw error;
 

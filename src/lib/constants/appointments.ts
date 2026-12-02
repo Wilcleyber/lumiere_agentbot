@@ -1,8 +1,8 @@
-import { createClient } from '@/lib/supabase/server';
+import { createAdminClient } from '@/lib/supabase/server';
 import { getServices } from './services';
 
 export async function getNextAvailableSlots(serviceName: string) {
-  const supabase = await createClient();
+  const supabase = await createAdminClient();
   const services = await getServices();
   
   // 1. ACHAR O SERVIÇO (E o dono dele)
@@ -31,7 +31,7 @@ export async function getNextAvailableSlots(serviceName: string) {
       .from('appointments')
       .select('date')
       .eq('user_id', ownerId)
-      .eq('status', 'pending')
+      .neq('status', 'canceled')
       .gte('date', `${dateStr} 00:00:00`)
       .lte('date', `${dateStr} 23:59:59`);
 

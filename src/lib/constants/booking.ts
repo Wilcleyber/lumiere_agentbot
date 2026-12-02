@@ -53,6 +53,9 @@ export async function finalizeBooking(
       price_at_time: service.price
     }]);
 
+  if (bookingError?.code === '23505') {
+    throw new Error('Esse horário já está ocupado. Escolha outro horário.');
+  }
   if (bookingError) throw bookingError;
 
   return { success: true };
