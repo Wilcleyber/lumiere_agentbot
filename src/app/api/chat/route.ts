@@ -4,6 +4,7 @@ import { getServicesAsText, getServices } from '@/lib/constants/services';
 import { getNextAvailableSlots } from '@/lib/constants/appointments';
 import { finalizeBooking } from '@/lib/constants/booking';
 import { createAdminClient } from '@/lib/supabase/server';
+import { getBrazilNow } from '@/lib/utils/datetime';
 
 export const dynamic = 'force-dynamic';
 const groq = createGroq({ apiKey: process.env.GROQ_API_KEY });
@@ -17,15 +18,7 @@ export async function POST(req: Request) {
     const supabase = await createAdminClient();
 
     // 1. DATA E HORA
-    const now = new Date();
-    const formatter = new Intl.DateTimeFormat('pt-BR', {
-      timeZone: 'America/Sao_Paulo',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    });
-    const parts = formatter.formatToParts(now);
-    const brDate = `${parts.find(p => p.type === 'year')?.value}-${parts.find(p => p.type === 'month')?.value}-${parts.find(p => p.type === 'day')?.value}`;
+    const brDate = getBrazilNow().dateStr;
 
     // 🧠 PASSO 1: A LUNA "PENSANDO" (EXTRAÇÃO SEMÂNTICA)
     const { text: extractedJson } = await generateText({
@@ -72,10 +65,28 @@ export async function POST(req: Request) {
     }
 
     // 3. DISPARO DO AGENDAMENTO (O Finalizador)
+    let bookingStatus:
+      | 'CONFIRMADO'
+      | 'JÁ ESTAVA CONFIRMADO'
+      | 'HORÁRIO INDISPONÍVEL'
+      | 'ERRO'
+      | 'NÃO INICIADO' = 'NÃO INICIADO';
     if (form.telefone && form.horario && servicoSelecionado && form.nome) {
        console.log("🚀 AGENDAMENTO VALIDADO! Enviando para o banco...");
-       finalizeBooking(form.nome, form.telefone, servicoSelecionado.name, form.horario, dataParaAgendamento)
-         .catch(err => console.error("❌ Erro ao salvar:", err));
+       try {
+         const bookingResult = await finalizeBooking(
+           form.nome,
+           form.telefone,
+           servicoSelecionado.name,
+           form.horario,
+           dataParaAgendamento
+         );
+         bookingStatus = bookingResult.success
+           ? bookingResult.alreadyExists ? 'JÁ ESTAVA CONFIRMADO' : 'CONFIRMADO'
+           : bookingResult.reason === 'SLOT_UNAVAILABLE' ? 'HORÁRIO INDISPONÍVEL' : 'ERRO';
+       } catch {
+         bookingStatus = 'ERRO';
+       }
     }
 
     // 4. RESPOSTA FLUIDA DA LUNA
@@ -89,6 +100,9 @@ export async function POST(req: Request) {
       - HORA: ${form.horario || 'Pendente'}
       - CLIENTE: ${form.nome || 'Pendente'}
       - TELEFONE: ${form.telefone || 'Pendente'}
+      STATUS DO AGENDAMENTO: ${bookingStatus}
+
+      Só diga que o agendamento está confirmado se o status for CONFIRMADO ou JÁ ESTAVA CONFIRMADO. Se for HORÁRIO INDISPONÍVEL, peça desculpas e ofereça outro horário da lista. Se for ERRO, peça para tentar novamente.
 
       SUA MISSÃO:
       1. Siga o fluxo: Saudação -> Serviço -> Horário -> Nome/Tel -> Confirmação.

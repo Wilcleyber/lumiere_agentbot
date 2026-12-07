@@ -1,67 +1,145 @@
 import { createAdminClient } from '@/lib/supabase/server';
 import { getServices } from './services';
+import {
+  addDays,
+  dayBounds,
+  dbTimestampToParts,
+  getBrazilNow,
+  getWeekday,
+  minutesToTime,
+  timeToMinutes,
+} from '@/lib/utils/datetime';
+
+const BUSINESS = {
+  openMin: 8 * 60,
+  closeMin: 18 * 60,
+  slotMin: 30,
+  workDays: [1, 2, 3, 4, 5],
+  maxSuggestions: 4,
+  lookaheadDays: 7,
+};
+
+type BusyInterval = { start: number; end: number };
+
+async function getBusyIntervals(
+  ownerId: string,
+  fromDate: string,
+  toDate: string
+): Promise<Map<string, BusyInterval[]>> {
+  const supabase = await createAdminClient();
+  const from = dayBounds(fromDate);
+  const to = dayBounds(toDate);
+  const { data, error } = await supabase
+    .from('appointments')
+    .select('date, service_id')
+    .eq('user_id', ownerId)
+    .neq('status', 'canceled')
+    .gte('date', from.start)
+    .lte('date', to.end);
+
+  if (error) {
+    console.error(
+      'Erro ao consultar horários ocupados:',
+      error instanceof Error ? error.message : 'erro desconhecido'
+    );
+    throw error;
+  }
+
+  const services = await getServices();
+  const durations = new Map<string, number>();
+  for (const service of services) {
+    if (service.user_id === ownerId) {
+      durations.set(service.id, service.duration || BUSINESS.slotMin);
+    }
+  }
+  const busy = new Map<string, BusyInterval[]>();
+
+  for (const appointment of data ?? []) {
+    const parts = dbTimestampToParts(appointment.date);
+    const duration = durations.get(appointment.service_id) || BUSINESS.slotMin;
+    const intervals = busy.get(parts.date) ?? [];
+    intervals.push({
+      start: parts.minutesOfDay,
+      end: parts.minutesOfDay + duration,
+    });
+    busy.set(parts.date, intervals);
+  }
+
+  return busy;
+}
 
 export async function getNextAvailableSlots(serviceName: string) {
-  const supabase = await createAdminClient();
-  const services = await getServices();
-  
-  // 1. ACHAR O SERVIÇO (E o dono dele)
-  const service = services.find(s => s.name.toLowerCase().includes(serviceName.toLowerCase()));
-  if (!service) {
-    console.error("❌ Serviço não encontrado no cache");
+  try {
+    const services = await getServices();
+    const service = services.find(s =>
+      s.name.toLowerCase().includes(serviceName.toLowerCase())
+    );
+    if (!service) return [];
+
+    const now = getBrazilNow();
+    const serviceDuration = service.duration || BUSINESS.slotMin;
+    const endDate = addDays(now.dateStr, BUSINESS.lookaheadDays - 1);
+    const busy = await getBusyIntervals(service.user_id, now.dateStr, endDate);
+    const availableSlots: { date: string; time: string; label: string }[] = [];
+
+    for (let dayOffset = 0; dayOffset < BUSINESS.lookaheadDays; dayOffset++) {
+      const date = addDays(now.dateStr, dayOffset);
+      if (!BUSINESS.workDays.includes(getWeekday(date))) continue;
+
+      for (
+        let start = BUSINESS.openMin;
+        start + serviceDuration <= BUSINESS.closeMin;
+        start += BUSINESS.slotMin
+      ) {
+        if (dayOffset === 0 && start <= now.minutesOfDay) continue;
+
+        const end = start + serviceDuration;
+        const overlaps = (busy.get(date) ?? []).some(
+          interval => start < interval.end && interval.start < end
+        );
+        if (overlaps) continue;
+
+        const time = minutesToTime(start);
+        const [, month, day] = date.split('-');
+        const label = dayOffset === 0
+          ? `hoje às ${time}`
+          : dayOffset === 1
+            ? `amanhã às ${time}`
+            : `dia ${Number(day)}/${Number(month)} às ${time}`;
+        availableSlots.push({ date, time, label });
+
+        if (availableSlots.length >= BUSINESS.maxSuggestions) return availableSlots;
+      }
+    }
+
+    return availableSlots;
+  } catch {
     return [];
   }
+}
 
-  const ownerId = service.user_id; 
-  console.log(`✅ Buscando para o dono: ${ownerId}`);
+export async function isSlotAvailable(
+  ownerId: string,
+  dateStr: string,
+  timeStr: string,
+  durationMin: number
+): Promise<boolean> {
+  const now = getBrazilNow();
+  const start = timeToMinutes(timeStr);
+  const end = start + durationMin;
 
-  const availableSlots: { date: string, time: string, label: string }[] = [];
-  const now = new Date(new Date().toLocaleString("en-US", {timeZone: "America/Sao_Paulo"}));
-
-  for (let dayOffset = 0; dayOffset < 7; dayOffset++) {
-    const checkDate = new Date(now);
-    checkDate.setDate(now.getDate() + dayOffset);
-    
-    if (checkDate.getDay() === 0 || checkDate.getDay() === 6) continue;
-
-    const dateStr = checkDate.toISOString().split('T')[0];
-
-    // 2. BUSCA SIMPLES (O básico que o Supabase entende)
-    const { data: occupied } = await supabase
-      .from('appointments')
-      .select('date')
-      .eq('user_id', ownerId)
-      .neq('status', 'canceled')
-      .gte('date', `${dateStr} 00:00:00`)
-      .lte('date', `${dateStr} 23:59:59`);
-
-    // Pegamos apenas a hora e minuto: "HH:mm"
-    const occupiedTimes = occupied?.map(acc => acc.date.substring(11, 16)) || [];
-    console.log(`🚫 Ocupados em ${dateStr}:`, occupiedTimes);
-
-    // 3. GERAR SLOTS
-    for (let hour = 8; hour <= 17.5; hour += 0.5) {
-      const h = Math.floor(hour).toString().padStart(2, '0');
-      const m = (hour % 1 === 0 ? "00" : "30");
-      const timeStr = `${h}:${m}`;
-
-      // Pula horários passados (se for hoje)
-      if (dayOffset === 0) {
-        if (parseInt(h) < now.getHours() || (parseInt(h) === now.getHours() && parseInt(m) <= now.getMinutes())) continue;
-      }
-
-      // Pula se estiver ocupado
-      if (occupiedTimes.includes(timeStr)) continue;
-
-      const label = dayOffset === 0 ? `hoje às ${timeStr}` : 
-                    dayOffset === 1 ? `amanhã às ${timeStr}` : 
-                    `dia ${checkDate.getDate()}/${checkDate.getMonth()+1} às ${timeStr}`;
-
-      availableSlots.push({ date: dateStr, time: timeStr, label });
-      if (availableSlots.length >= 4) break;
-    }
-    if (availableSlots.length >= 4) break;
+  if (!BUSINESS.workDays.includes(getWeekday(dateStr))) return false;
+  if (start < BUSINESS.openMin || end > BUSINESS.closeMin) return false;
+  if (dateStr < now.dateStr || (dateStr === now.dateStr && start <= now.minutesOfDay)) {
+    return false;
   }
 
-  return availableSlots;
+  try {
+    const busy = await getBusyIntervals(ownerId, dateStr, dateStr);
+    return !(busy.get(dateStr) ?? []).some(
+      interval => start < interval.end && interval.start < end
+    );
+  } catch {
+    return false;
+  }
 }

@@ -1,4 +1,14 @@
 import { createAdminClient } from '@/lib/supabase/server';
+import { isSlotAvailable } from './appointments';
+import { toDbTimestamp } from '@/lib/utils/datetime';
+
+export type BookingResult =
+  | { success: true; alreadyExists: boolean; appointmentId: string }
+  | {
+      success: false;
+      reason: 'SERVICE_NOT_FOUND' | 'SLOT_UNAVAILABLE' | 'DB_ERROR';
+      message?: string;
+    };
 
 export async function finalizeBooking(
   name: string,
@@ -6,57 +16,88 @@ export async function finalizeBooking(
   serviceName: string,
   time: string,
   date: string
-) {
-  const supabase = await createAdminClient();
+): Promise<BookingResult> {
+  try {
+    const supabase = await createAdminClient();
+    const { data: service, error: serviceErr } = await supabase
+      .from('services')
+      .select('id, price, duration, user_id')
+      .ilike('name', `%${serviceName}%`)
+      .maybeSingle();
 
-  // 1. Busca o serviço e o dono
-  const { data: service, error: serviceErr } = await supabase
-    .from('services')
-    .select('id, price, user_id')
-    .ilike('name', `%${serviceName}%`)
-    .single();
+    if (serviceErr) return { success: false, reason: 'DB_ERROR' };
+    if (!service) return { success: false, reason: 'SERVICE_NOT_FOUND' };
 
-  if (serviceErr || !service) throw new Error("Serviço não encontrado.");
-
-  const ownerId = service.user_id;
-
-  // 2. Busca ou Cria o Cliente 
-  let { data: client } = await supabase
-    .from('clients')
-    .select('id')
-    .eq('phone', phone)
-    .eq('user_id', ownerId) 
-    .single();
-
-  if (!client) {
-    const { data: newClient, error: clientError } = await supabase
+    const ownerId = service.user_id;
+    const normalizedPhone = phone.replace(/\D/g, '');
+    const { data: foundClient, error: clientSearchError } = await supabase
       .from('clients')
-      .insert([{ name, phone, user_id: ownerId }])
-      .select()
+      .select('id')
+      .eq('phone', normalizedPhone)
+      .eq('user_id', ownerId)
+      .maybeSingle();
+
+    if (clientSearchError) return { success: false, reason: 'DB_ERROR' };
+
+    let client = foundClient;
+    if (!client) {
+      const { data: newClient, error: clientError } = await supabase
+        .from('clients')
+        .insert([{ name, phone: normalizedPhone, user_id: ownerId }])
+        .select('id')
+        .single();
+      if (clientError || !newClient) return { success: false, reason: 'DB_ERROR' };
+      client = newClient;
+    }
+
+    const timestamp = toDbTimestamp(date, time);
+    const { data: existingAppointment, error: existingError } = await supabase
+      .from('appointments')
+      .select('id')
+      .eq('user_id', ownerId)
+      .eq('client_id', client.id)
+      .eq('service_id', service.id)
+      .eq('date', timestamp)
+      .neq('status', 'canceled')
+      .maybeSingle();
+
+    if (existingError) return { success: false, reason: 'DB_ERROR' };
+    if (existingAppointment) {
+      return {
+        success: true,
+        alreadyExists: true,
+        appointmentId: existingAppointment.id,
+      };
+    }
+
+    if (!(await isSlotAvailable(ownerId, date, time, service.duration || 30))) {
+      return { success: false, reason: 'SLOT_UNAVAILABLE' };
+    }
+
+    const { data: appointment, error: bookingError } = await supabase
+      .from('appointments')
+      .insert([{
+        client_id: client.id,
+        service_id: service.id,
+        user_id: ownerId,
+        date: timestamp,
+        status: 'pending',
+        price_at_time: service.price,
+      }])
+      .select('id')
       .single();
-    if (clientError) throw clientError;
-    client = newClient;
+
+    if (bookingError?.code === '23505') {
+      return { success: false, reason: 'SLOT_UNAVAILABLE' };
+    }
+    if (bookingError || !appointment) return { success: false, reason: 'DB_ERROR' };
+
+    return {
+      success: true,
+      alreadyExists: false,
+      appointmentId: appointment.id,
+    };
+  } catch {
+    return { success: false, reason: 'DB_ERROR' };
   }
-
-  // 3. FORMATAÇÃO PARA O SUPABASE (Fuso -03:00)
-  const finalTimestamp = `${date} ${time}:00`;
-
-  // 4. Cria o Agendamento
-  const { error: bookingError } = await supabase
-    .from('appointments')
-    .insert([{
-      client_id: client!.id,
-      service_id: service.id,
-      user_id: ownerId, 
-      date: finalTimestamp,
-      status: 'pending',
-      price_at_time: service.price
-    }]);
-
-  if (bookingError?.code === '23505') {
-    throw new Error('Esse horário já está ocupado. Escolha outro horário.');
-  }
-  if (bookingError) throw bookingError;
-
-  return { success: true };
 }
