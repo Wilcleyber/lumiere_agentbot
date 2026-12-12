@@ -1,53 +1,49 @@
 import { createAdminClient } from '@/lib/supabase/server';
 
-// Nosso cache em memória
-let servicesCache: any[] | null = null;
-let lastFetch = 0;
-const CACHE_DURATION = 30 * 60 * 1000; // 30 minutos
+export interface Service {
+  id: string;
+  name: string;
+  price: number;
+  duration: number | null;
+  user_id: string;
+}
 
-export async function getServices() {
-  const clinicOwnerId = process.env.CLINIC_OWNER_ID;
-  if (!clinicOwnerId) {
-    throw new Error('A variável de ambiente CLINIC_OWNER_ID não está configurada.');
-  }
+const servicesCache = new Map<string, { data: Service[]; ts: number }>();
+const CACHE_DURATION = 5 * 60 * 1000;
 
+export async function getServices(ownerId: string): Promise<Service[]> {
   const now = Date.now();
+  const cached = servicesCache.get(ownerId);
 
-  // Se já temos o cache e ele não expirou, retorna ele
-  if (servicesCache && (now - lastFetch < CACHE_DURATION)) {
-    console.log(">>> [CACHE] Usando espelho de serviços.");
-    return servicesCache;
+  if (cached && now - cached.ts < CACHE_DURATION) {
+    return cached.data;
   }
 
-  // Se não, busca no Supabase
   try {
-    console.log(">>> [DB] Buscando serviços no Supabase...");
     const supabase = await createAdminClient();
     const { data, error } = await supabase
-      .from('services') 
+      .from('services')
       .select('id, name, price, duration, user_id')
-      .eq('user_id', clinicOwnerId);
+      .eq('user_id', ownerId);
 
     if (error) throw error;
 
-    servicesCache = data;
-    lastFetch = now;
-    return servicesCache;
+    const services = (data ?? []) as Service[];
+    servicesCache.set(ownerId, { data: services, ts: now });
+    return services;
   } catch (error) {
     console.error("❌ Erro ao buscar serviços:", error);
-    return servicesCache || []; 
+    return cached?.data ?? [];
   }
 }
 
-// A NOVIDADE: Transforma o array do banco em texto para o Prompt da Luna
-export async function getServicesAsText() {
-  const services = await getServices();
+export async function getServicesAsText(ownerId: string): Promise<string> {
+  const services = await getServices(ownerId);
   
   if (!services || services.length === 0) {
     return "No momento, não temos serviços cadastrados.";
   }
 
-  // Transforma em uma listinha bonita para o System Prompt
   return services
     .map(s => `- ${s.name}: R$ ${s.price}`)
     .join('\n');

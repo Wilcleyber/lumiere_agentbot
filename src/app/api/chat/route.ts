@@ -3,8 +3,9 @@ import { streamText, generateText } from 'ai';
 import { getServicesAsText, getServices } from '@/lib/constants/services';
 import { getNextAvailableSlots } from '@/lib/constants/appointments';
 import { finalizeBooking } from '@/lib/constants/booking';
+import { getClinicBySlug, getFallbackClinic } from '@/lib/constants/clinics';
 import { createAdminClient } from '@/lib/supabase/server';
-import { getBrazilNow } from '@/lib/utils/datetime';
+import { getBrazilNow, minutesToTime } from '@/lib/utils/datetime';
 
 export const dynamic = 'force-dynamic';
 const groq = createGroq({ apiKey: process.env.GROQ_API_KEY });
@@ -12,7 +13,16 @@ const MODEL_ID = 'openai/gpt-oss-20b';
 
 export async function POST(req: Request) {
   try {
-    const { messages } = await req.json();
+    const { messages, slug } = await req.json();
+    const clinic = slug !== undefined
+      ? await getClinicBySlug(slug)
+      : await getFallbackClinic();
+    if (!clinic) {
+      return slug !== undefined
+        ? Response.json({ error: 'CLINIC_NOT_FOUND' }, { status: 404 })
+        : Response.json({ error: 'CLINIC_REQUIRED' }, { status: 400 });
+    }
+
     const lastUserMessage = messages.filter((m: any) => m.role === 'user').at(-1)?.content || "";
     const recentMessages = messages.slice(-6);
     const supabase = await createAdminClient();
@@ -39,8 +49,8 @@ export async function POST(req: Request) {
     }
 
     // 2. LOGICA DE NEGÓCIO (SERVIÇOS E SLOTS)
-    const servicesRaw = await getServices();
-    const menuDeServicos = await getServicesAsText();
+    const servicesRaw = await getServices(clinic.ownerId);
+    const menuDeServicos = await getServicesAsText(clinic.ownerId);
     
     // Busca o objeto do serviço no banco com base no nome que a IA extraiu
     let servicoSelecionado = servicesRaw.find(s => 
@@ -52,7 +62,7 @@ export async function POST(req: Request) {
     let dataParaAgendamento = brDate;
 
     if (servicoSelecionado) {
-      const slots = await getNextAvailableSlots(servicoSelecionado.name);
+      const slots = await getNextAvailableSlots(clinic, servicoSelecionado);
       
       if (form.horario) {
         const slotEscolhido = slots.find(s => s.time === form.horario);
@@ -74,13 +84,14 @@ export async function POST(req: Request) {
     if (form.telefone && form.horario && servicoSelecionado && form.nome) {
        console.log("🚀 AGENDAMENTO VALIDADO! Enviando para o banco...");
        try {
-         const bookingResult = await finalizeBooking(
-           form.nome,
-           form.telefone,
-           servicoSelecionado.name,
-           form.horario,
-           dataParaAgendamento
-         );
+         const bookingResult = await finalizeBooking({
+           clinic,
+           serviceId: servicoSelecionado.id,
+           name: form.nome,
+           phone: form.telefone,
+           time: form.horario,
+           date: dataParaAgendamento,
+         });
          bookingStatus = bookingResult.success
            ? bookingResult.alreadyExists ? 'JÁ ESTAVA CONFIRMADO' : 'CONFIRMADO'
            : bookingResult.reason === 'SLOT_UNAVAILABLE' ? 'HORÁRIO INDISPONÍVEL' : 'ERRO';
@@ -93,7 +104,8 @@ export async function POST(req: Request) {
     return streamText({
       model: groq(MODEL_ID),
       messages: recentMessages,
-      system: `Você é a Luna, atendente da Clínica Lumière. ✨
+      system: `Você é a Luna, atendente da Clínica ${clinic.name}. ✨
+      Funcionamento: ${clinic.workDays.map(day => ['domingo', 'segunda-feira', 'terça-feira', 'quarta-feira', 'quinta-feira', 'sexta-feira', 'sábado'][day]).join(', ') || 'nenhum dia'} — ${minutesToTime(clinic.openMin)} às ${minutesToTime(clinic.closeMin)}.
       
       DADOS DO FORMULÁRIO ATUAL:
       - SERVIÇO: ${servicoSelecionado?.name || 'Pendente'}

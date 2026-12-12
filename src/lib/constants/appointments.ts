@@ -1,5 +1,7 @@
 import { createAdminClient } from '@/lib/supabase/server';
 import { getServices } from './services';
+import type { Service } from './services';
+import type { ClinicConfig } from './clinics';
 import {
   addDays,
   dayBounds,
@@ -10,19 +12,13 @@ import {
   timeToMinutes,
 } from '@/lib/utils/datetime';
 
-const BUSINESS = {
-  openMin: 8 * 60,
-  closeMin: 18 * 60,
-  slotMin: 30,
-  workDays: [1, 2, 3, 4, 5],
-  maxSuggestions: 4,
-  lookaheadDays: 7,
-};
+const maxSuggestions = 4;
+const lookaheadDays = 7;
 
 type BusyInterval = { start: number; end: number };
 
 async function getBusyIntervals(
-  ownerId: string,
+  clinic: ClinicConfig,
   fromDate: string,
   toDate: string
 ): Promise<Map<string, BusyInterval[]>> {
@@ -31,8 +27,8 @@ async function getBusyIntervals(
   const to = dayBounds(toDate);
   const { data, error } = await supabase
     .from('appointments')
-    .select('date, service_id')
-    .eq('user_id', ownerId)
+    .select('date, service_id, duration_at_time')
+    .eq('user_id', clinic.ownerId)
     .neq('status', 'canceled')
     .gte('date', from.start)
     .lte('date', to.end);
@@ -45,18 +41,18 @@ async function getBusyIntervals(
     throw error;
   }
 
-  const services = await getServices();
+  const services = await getServices(clinic.ownerId);
   const durations = new Map<string, number>();
   for (const service of services) {
-    if (service.user_id === ownerId) {
-      durations.set(service.id, service.duration || BUSINESS.slotMin);
-    }
+    if (service.duration !== null) durations.set(service.id, service.duration);
   }
   const busy = new Map<string, BusyInterval[]>();
 
   for (const appointment of data ?? []) {
     const parts = dbTimestampToParts(appointment.date);
-    const duration = durations.get(appointment.service_id) || BUSINESS.slotMin;
+    const duration = appointment.duration_at_time
+      ?? durations.get(appointment.service_id)
+      ?? clinic.slotMin;
     const intervals = busy.get(parts.date) ?? [];
     intervals.push({
       start: parts.minutesOfDay,
@@ -68,28 +64,22 @@ async function getBusyIntervals(
   return busy;
 }
 
-export async function getNextAvailableSlots(serviceName: string) {
+export async function getNextAvailableSlots(clinic: ClinicConfig, service: Service) {
   try {
-    const services = await getServices();
-    const service = services.find(s =>
-      s.name.toLowerCase().includes(serviceName.toLowerCase())
-    );
-    if (!service) return [];
-
     const now = getBrazilNow();
-    const serviceDuration = service.duration || BUSINESS.slotMin;
-    const endDate = addDays(now.dateStr, BUSINESS.lookaheadDays - 1);
-    const busy = await getBusyIntervals(service.user_id, now.dateStr, endDate);
+    const serviceDuration = service.duration ?? clinic.slotMin;
+    const endDate = addDays(now.dateStr, lookaheadDays - 1);
+    const busy = await getBusyIntervals(clinic, now.dateStr, endDate);
     const availableSlots: { date: string; time: string; label: string }[] = [];
 
-    for (let dayOffset = 0; dayOffset < BUSINESS.lookaheadDays; dayOffset++) {
+    for (let dayOffset = 0; dayOffset < lookaheadDays; dayOffset++) {
       const date = addDays(now.dateStr, dayOffset);
-      if (!BUSINESS.workDays.includes(getWeekday(date))) continue;
+      if (!clinic.workDays.includes(getWeekday(date))) continue;
 
       for (
-        let start = BUSINESS.openMin;
-        start + serviceDuration <= BUSINESS.closeMin;
-        start += BUSINESS.slotMin
+        let start = clinic.openMin;
+        start + serviceDuration <= clinic.closeMin;
+        start += clinic.slotMin
       ) {
         if (dayOffset === 0 && start <= now.minutesOfDay) continue;
 
@@ -108,7 +98,7 @@ export async function getNextAvailableSlots(serviceName: string) {
             : `dia ${Number(day)}/${Number(month)} às ${time}`;
         availableSlots.push({ date, time, label });
 
-        if (availableSlots.length >= BUSINESS.maxSuggestions) return availableSlots;
+        if (availableSlots.length >= maxSuggestions) return availableSlots;
       }
     }
 
@@ -119,7 +109,7 @@ export async function getNextAvailableSlots(serviceName: string) {
 }
 
 export async function isSlotAvailable(
-  ownerId: string,
+  clinic: ClinicConfig,
   dateStr: string,
   timeStr: string,
   durationMin: number
@@ -128,14 +118,15 @@ export async function isSlotAvailable(
   const start = timeToMinutes(timeStr);
   const end = start + durationMin;
 
-  if (!BUSINESS.workDays.includes(getWeekday(dateStr))) return false;
-  if (start < BUSINESS.openMin || end > BUSINESS.closeMin) return false;
+  if (!clinic.workDays.includes(getWeekday(dateStr))) return false;
+  if (start < clinic.openMin || end > clinic.closeMin) return false;
+  if ((start - clinic.openMin) % clinic.slotMin !== 0) return false;
   if (dateStr < now.dateStr || (dateStr === now.dateStr && start <= now.minutesOfDay)) {
     return false;
   }
 
   try {
-    const busy = await getBusyIntervals(ownerId, dateStr, dateStr);
+    const busy = await getBusyIntervals(clinic, dateStr, dateStr);
     return !(busy.get(dateStr) ?? []).some(
       interval => start < interval.end && interval.start < end
     );

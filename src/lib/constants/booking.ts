@@ -1,6 +1,7 @@
 import { createAdminClient } from '@/lib/supabase/server';
 import { isSlotAvailable } from './appointments';
 import { toDbTimestamp } from '@/lib/utils/datetime';
+import type { ClinicConfig } from './clinics';
 
 export type BookingResult =
   | { success: true; alreadyExists: boolean; appointmentId: string }
@@ -10,25 +11,34 @@ export type BookingResult =
       message?: string;
     };
 
-export async function finalizeBooking(
-  name: string,
-  phone: string,
-  serviceName: string,
-  time: string,
-  date: string
-): Promise<BookingResult> {
+export async function finalizeBooking({
+  clinic,
+  serviceId,
+  name,
+  phone,
+  time,
+  date,
+}: {
+  clinic: ClinicConfig;
+  serviceId: string;
+  name: string;
+  phone: string;
+  time: string;
+  date: string;
+}): Promise<BookingResult> {
   try {
     const supabase = await createAdminClient();
     const { data: service, error: serviceErr } = await supabase
       .from('services')
       .select('id, price, duration, user_id')
-      .ilike('name', `%${serviceName}%`)
+      .eq('id', serviceId)
+      .eq('user_id', clinic.ownerId)
       .maybeSingle();
 
     if (serviceErr) return { success: false, reason: 'DB_ERROR' };
     if (!service) return { success: false, reason: 'SERVICE_NOT_FOUND' };
 
-    const ownerId = service.user_id;
+    const ownerId = clinic.ownerId;
     const normalizedPhone = phone.replace(/\D/g, '');
     const { data: foundClient, error: clientSearchError } = await supabase
       .from('clients')
@@ -70,7 +80,8 @@ export async function finalizeBooking(
       };
     }
 
-    if (!(await isSlotAvailable(ownerId, date, time, service.duration || 30))) {
+    const duration = service.duration ?? clinic.slotMin;
+    if (!(await isSlotAvailable(clinic, date, time, duration))) {
       return { success: false, reason: 'SLOT_UNAVAILABLE' };
     }
 
@@ -83,6 +94,7 @@ export async function finalizeBooking(
         date: timestamp,
         status: 'pending',
         price_at_time: service.price,
+        duration_at_time: duration,
       }])
       .select('id')
       .single();
